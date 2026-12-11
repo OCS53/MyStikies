@@ -7,3 +7,16 @@ installer/*.dmg
 *.parquet
 *.bak
 *.tmp
+venv/
+.venv/
+env/
+__pycache__/
+build/
+.next/
+.nuxt/
+.gradle/
+Pods/
+.cache/
+coverage/
+*.pyc
+.DS_Store

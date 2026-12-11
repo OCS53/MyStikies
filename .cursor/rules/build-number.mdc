@@ -1,0 +1,22 @@
+---
+description: 디버그·설치판 빌드 때 Stikies 버전 번호를 올리는 규칙
+alwaysApply: true
+---
+
+# 빌드 번호
+
+버전은 `메이저.가운데.마지막` 이다. 현재 예: `0.1.1`.
+
+- 디버깅 한 차례를 시작하기 직전, 마지막 번호를 +1 한다. 예: `0.1.1` → `0.1.2`.
+- 설치판(DMG, NSIS 등 `tauri build`)을 만들기 직전, 가운데 번호를 +1 한다. 마지막 번호는 그대로 둔다. 예: `0.1.2` → `0.2.2`.
+- 메이저 번호는 사용자가 명시적으로 올리라고 할 때만 바꾼다.
+
+디버깅 한 차례는 개발용 앱 실행·재시작, 또는 이미 떠 있는 앱에서 원인을 고치고 확인하는 작업이다. 같은 차례 안의 추가 수정은 번호를 다시 올리지 않는다. 질문, 규칙 수정, 커밋만 하는 경우에는 올리지 않는다.
+
+올릴 때 아래 앱 버전만 같은 값으로 맞춘다. 의존성 버전은 바꾸지 않는다.
+
+- `package.json`의 `version`
+- `package-lock.json`의 루트 `version`과 `packages[""].version`
+- `src-tauri/tauri.conf.json`의 `version`
+- `src-tauri/Cargo.toml`의 `version`
+- `src-tauri/Cargo.lock`에서 `name = "stikies"`인 패키지의 `version`만

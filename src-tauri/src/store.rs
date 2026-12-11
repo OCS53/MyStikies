@@ -13,8 +13,9 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
 use crate::model::{
-    color_or_default, new_id, now_ms, snippet_from_html, Asset, AssetDto, Note, NoteDto,
-    NoteSummary, Settings, SettingsDto, DEFAULT_HEIGHT, DEFAULT_WIDTH,
+    clean_group_name, clean_tags, color_or_default, group_edge, new_id, now_ms, ai_model_or_default, record_quality_or_default, record_volume_or_default, search_text,
+    snippet_from_html, Asset, AssetDto, Group, GroupDto, Note, NoteDto, NoteSummary, Settings,
+    SettingsDto, COLORS, DEFAULT_HEIGHT, DEFAULT_WIDTH,
 };
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -23,9 +24,11 @@ const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 pub struct Store {
     pub settings: Settings,
     pub notes: Vec<Note>,
+    pub groups: Vec<Group>,
     config_path: PathBuf,
     data_dir: PathBuf,
     notes_dirty: bool,
+    groups_dirty: bool,
     settings_dirty: bool,
 }
 
@@ -40,24 +43,32 @@ impl Store {
             Settings::default()
         });
         settings.default_color = color_or_default(&settings.default_color);
+        settings.record_quality = record_quality_or_default(&settings.record_quality);
+        settings.record_volume = record_volume_or_default(settings.record_volume);
+        settings.ai_model = ai_model_or_default(&settings.ai_model);
         let data_dir = resolve_data_dir(&settings);
         let _ = fs::create_dir_all(&data_dir);
         let mut store = Self {
             settings,
             notes: Vec::new(),
+            groups: Vec::new(),
             config_path,
             data_dir,
             notes_dirty: false,
+            groups_dirty: false,
             settings_dirty: false,
         };
         store.notes = store.read_notes_resilient();
+        store.groups = store.read_groups_resilient();
         if !store.settings.welcome_done && store.notes.is_empty() {
             store.notes.push(welcome_note());
             store.settings.welcome_done = true;
             store.notes_dirty = true;
             store.settings_dirty = true;
-            store.flush();
         }
+        store.ensure_default_group();
+        store.sync_index_chrome();
+        store.flush();
         store
     }
 
@@ -73,6 +84,13 @@ impl Store {
                 self.notes_dirty = false;
             }
         }
+        if self.groups_dirty {
+            if let Err(err) = write_groups(&self.groups_path(), &self.groups) {
+                eprintln!("groups save failed: {err}");
+            } else {
+                self.groups_dirty = false;
+            }
+        }
         if self.settings_dirty {
             if let Err(err) = write_settings(&self.config_path, &self.settings) {
                 eprintln!("settings save failed: {err}");
@@ -84,6 +102,10 @@ impl Store {
 
     pub fn mark_notes(&mut self) {
         self.notes_dirty = true;
+    }
+
+    pub fn mark_groups(&mut self) {
+        self.groups_dirty = true;
     }
 
     pub fn mark_settings(&mut self) {
@@ -106,13 +128,29 @@ impl Store {
             .map(|note| NoteSummary {
                 id: note.id.clone(),
                 title: display_title(note),
-                snippet: snippet_from_html(&note.body_html),
+                snippet: if note.seal.is_empty() {
+                    snippet_from_html(&note.body_html)
+                } else {
+                    "암호로 보호됨".into()
+                },
                 color: note.color.clone(),
                 pinned: note.pinned,
                 is_open: note.is_open,
                 archived: note.archived,
                 updated_at_ms: note.updated_at_ms,
                 remind_at_ms: note.remind_at_ms,
+                tags: if note.seal.is_empty() {
+                    note.tags.clone()
+                } else {
+                    Vec::new()
+                },
+                search_text: if note.seal.is_empty() {
+                    search_text(&note.title, &note.tags, &note.body_html)
+                } else {
+                    search_text(&crate::model::cover_title(&note.seal_label), &[], "")
+                },
+                group_id: note.group_id.clone(),
+                sealed: !note.seal.is_empty(),
             })
             .collect();
         items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
@@ -132,7 +170,25 @@ impl Store {
             note_count: self.notes.iter().filter(|note| !note.archived).count(),
             notes_bytes: file_len(&self.notes_path()),
             assets_bytes: file_len(&self.assets_path()),
+            record_quality: self.settings.record_quality.clone(),
+            record_volume: self.settings.record_volume,
+            ai_enabled: self.settings.ai_enabled,
+            ai_model: self.settings.ai_model.clone(),
+            ai_auto_title: self.settings.ai_auto_title,
         }
+    }
+
+    pub fn set_ai_auto_title(&mut self, enabled: bool) {
+        self.settings.ai_auto_title = enabled;
+        self.settings_dirty = true;
+        self.flush();
+    }
+
+    pub fn set_ai(&mut self, enabled: bool, model: &str) {
+        self.settings.ai_enabled = enabled;
+        self.settings.ai_model = ai_model_or_default(model);
+        self.settings_dirty = true;
+        self.flush();
     }
 
     pub fn save_body(&mut self, id: &str, title: String, body_html: String) -> Result<(), String> {
@@ -140,6 +196,12 @@ impl Store {
             return Err("노트 내용이 너무 깁니다".into());
         }
         let note = self.note_mut(id).ok_or("노트를 찾을 수 없습니다")?;
+        if note.locked {
+            return Err("잠긴 메모는 수정할 수 없습니다".into());
+        }
+        if !note.seal.is_empty() {
+            return Err("암호로 보호된 메모입니다".into());
+        }
         note.title = title.chars().take(80).collect();
         note.body_html = body_html;
         note.updated_at_ms = now_ms();
@@ -148,18 +210,191 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_tags(&mut self, id: &str, tags: &[String]) -> Result<Vec<String>, String> {
+        let cleaned = clean_tags(tags);
+        let note = self.note_mut(id).ok_or("노트를 찾을 수 없습니다")?;
+        if note.locked {
+            return Err("잠긴 메모는 수정할 수 없습니다".into());
+        }
+        note.tags = cleaned.clone();
+        note.updated_at_ms = now_ms();
+        self.notes_dirty = true;
+        self.flush();
+        Ok(cleaned)
+    }
+
+    pub fn group_dtos(&self) -> Vec<GroupDto> {
+        let top = self.settings.index_always_on_top;
+        let hide = self.settings.index_auto_hide;
+        let spaces = self.settings.index_on_all_spaces;
+        self.groups
+            .iter()
+            .map(|group| {
+                let mut dto = GroupDto::from(group);
+                dto.always_on_top = top;
+                dto.auto_hide = hide;
+                dto.all_spaces = spaces;
+                dto
+            })
+            .collect()
+    }
+
+    pub fn default_group_id(&self) -> String {
+        self.groups
+            .first()
+            .map(|group| group.id.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<GroupDto, String> {
+        let name = clean_group_name(name);
+        if name.is_empty() {
+            return Err("그룹 이름을 입력하세요".into());
+        }
+        let index = self.groups.len();
+        let group = Group {
+            id: new_id(),
+            name,
+            color: COLORS[index % COLORS.len()].to_string(),
+            edge: if index % 2 == 0 { "left" } else { "right" }.into(),
+            y_ratio: (0.16 + index as f64 * 0.12).clamp(0.0, 0.86),
+            hidden: false,
+            always_on_top: self.settings.index_always_on_top,
+            auto_hide: self.settings.index_auto_hide,
+            created_at_ms: now_ms(),
+        };
+        let dto = GroupDto::from(&group);
+        self.groups.push(group);
+        self.groups_dirty = true;
+        self.flush();
+        Ok(dto)
+    }
+
+    pub fn update_group(&mut self, id: &str, name: &str, color: &str) -> Result<GroupDto, String> {
+        let name = clean_group_name(name);
+        if name.is_empty() {
+            return Err("그룹 이름을 입력하세요".into());
+        }
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or("그룹을 찾을 수 없습니다")?;
+        group.name = name;
+        group.color = color_or_default(color);
+        let dto = GroupDto::from(&*group);
+        self.groups_dirty = true;
+        self.flush();
+        Ok(dto)
+    }
+
+    pub fn delete_group(&mut self, id: &str) -> Result<(Vec<String>, Option<String>), String> {
+        if !self.groups.iter().any(|group| group.id == id) {
+            return Err("그룹을 찾을 수 없습니다".into());
+        }
+        let mut archived_ids = Vec::new();
+        let now = now_ms();
+        for note in &mut self.notes {
+            if note.group_id == id && !note.archived {
+                note.archived = true;
+                note.is_open = false;
+                note.updated_at_ms = now;
+                archived_ids.push(note.id.clone());
+                self.notes_dirty = true;
+            }
+        }
+        self.groups.retain(|group| group.id != id);
+        self.groups_dirty = true;
+        let remaining = self.groups.len();
+        self.ensure_default_group();
+        let replacement = if self.groups.len() > remaining {
+            Some(self.groups[0].id.clone())
+        } else {
+            None
+        };
+        self.flush();
+        Ok((archived_ids, replacement))
+    }
+
+    pub fn place_group(&mut self, id: &str, edge: &str, y_ratio: f64) -> Result<(), String> {
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or("그룹을 찾을 수 없습니다")?;
+        group.edge = group_edge(edge);
+        group.y_ratio = if y_ratio.is_finite() {
+            y_ratio.clamp(0.0, 1.0)
+        } else {
+            group.y_ratio
+        };
+        self.groups_dirty = true;
+        self.flush();
+        Ok(())
+    }
+
+    pub fn set_index_options(&mut self, always_on_top: bool, auto_hide: bool, on_all_spaces: bool) {
+        self.settings.index_always_on_top = always_on_top;
+        self.settings.index_auto_hide = auto_hide;
+        self.settings.index_on_all_spaces = on_all_spaces;
+        self.settings_dirty = true;
+        for group in &mut self.groups {
+            group.always_on_top = always_on_top;
+            group.auto_hide = auto_hide;
+        }
+        self.groups_dirty = true;
+        self.flush();
+    }
+
+    fn sync_index_chrome(&mut self) {
+        let top = self.settings.index_always_on_top;
+        let hide = self.settings.index_auto_hide;
+        for group in &mut self.groups {
+            if group.always_on_top != top || group.auto_hide != hide {
+                group.always_on_top = top;
+                group.auto_hide = hide;
+                self.groups_dirty = true;
+            }
+        }
+    }
+
+    pub fn assign_note_group(&mut self, note_id: &str, group_id: &str) -> Result<(), String> {
+        if !self.groups.iter().any(|group| group.id == group_id) {
+            return Err("그룹을 찾을 수 없습니다".into());
+        }
+        let note = self.note_mut(note_id).ok_or("노트를 찾을 수 없습니다")?;
+        note.group_id = group_id.to_string();
+        note.updated_at_ms = now_ms();
+        self.notes_dirty = true;
+        self.flush();
+        Ok(())
+    }
+
+    pub fn note_ids_in_group(&self, group_id: &str) -> Vec<String> {
+        self.notes
+            .iter()
+            .filter(|note| !note.archived && note.group_id == group_id)
+            .map(|note| note.id.clone())
+            .collect()
+    }
+
     pub fn add_asset(&self, note_id: &str, mime: &str, bytes: Vec<u8>) -> Result<AssetDto, String> {
         if !self.notes.iter().any(|note| note.id == note_id) {
             return Err("노트를 찾을 수 없습니다".into());
         }
-        if !mime.starts_with("image/") {
-            return Err("이미지 파일만 붙일 수 있습니다".into());
+        let audio = mime.starts_with("audio/");
+        if !mime.starts_with("image/") && !audio {
+            return Err("이미지와 녹음만 붙일 수 있습니다".into());
         }
         if bytes.len() > MAX_IMAGE_BYTES {
-            return Err("이미지가 20MB를 넘습니다".into());
+            return Err(if audio {
+                "녹음이 20MB를 넘습니다".into()
+            } else {
+                "이미지가 20MB를 넘습니다".into()
+            });
         }
         if bytes.is_empty() {
-            return Err("빈 이미지입니다".into());
+            return Err(if audio { "빈 녹음입니다".into() } else { "빈 이미지입니다".into() });
         }
         let mut assets = read_assets(&self.assets_path())?;
         let asset = Asset {
@@ -210,7 +445,11 @@ impl Store {
         copy.x += 28.0;
         copy.y += 28.0;
         copy.is_open = true;
+        copy.listed = false;
         copy.archived = false;
+        copy.locked = false;
+        copy.seal.clear();
+        copy.seal_label.clear();
         copy.remind_at_ms = None;
         copy.created_at_ms = now_ms();
         copy.updated_at_ms = copy.created_at_ms;
@@ -218,6 +457,35 @@ impl Store {
         self.notes_dirty = true;
         self.flush();
         Ok(new_note_id)
+    }
+
+    pub fn add_summary(&mut self, id: &str, title: String, body_html: String) -> Result<String, String> {
+        if body_html.len() > MAX_HTML_BYTES {
+            return Err("노트 내용이 너무 깁니다".into());
+        }
+        let source = self.note(id).cloned().ok_or("노트를 찾을 수 없습니다")?;
+        let new_id = new_id();
+        let mut copy = source;
+        copy.id = new_id.clone();
+        copy.title = title.chars().take(80).collect();
+        copy.body_html = body_html;
+        copy.x += 28.0;
+        copy.y += 28.0;
+        copy.collapsed = false;
+        copy.locked = false;
+        copy.seal.clear();
+        copy.seal_label.clear();
+        copy.is_open = true;
+        copy.listed = false;
+        copy.archived = false;
+        copy.remind_at_ms = None;
+        copy.tags.clear();
+        copy.created_at_ms = now_ms();
+        copy.updated_at_ms = copy.created_at_ms;
+        self.notes.push(copy);
+        self.notes_dirty = true;
+        self.flush();
+        Ok(new_id)
     }
 
     pub fn archive(&mut self, id: &str) -> Result<(), String> {
@@ -233,7 +501,7 @@ impl Store {
     pub fn restore(&mut self, id: &str) -> Result<(), String> {
         let note = self.note_mut(id).ok_or("노트를 찾을 수 없습니다")?;
         note.archived = false;
-        note.is_open = true;
+        note.is_open = false;
         note.updated_at_ms = now_ms();
         self.notes_dirty = true;
         self.flush();
@@ -275,7 +543,8 @@ impl Store {
         fs::create_dir_all(&new_dir).map_err(|err| err.to_string())?;
         let dest_notes = new_dir.join("notes.parquet");
         let dest_assets = new_dir.join("assets.parquet");
-        if dest_notes.exists() || dest_assets.exists() {
+        let dest_groups = new_dir.join("groups.parquet");
+        if dest_notes.exists() || dest_assets.exists() || dest_groups.exists() {
             return Err("대상 폴더에 이미 노트 파일이 있습니다. 그 폴더를 여세요.".into());
         }
         self.flush();
@@ -288,18 +557,26 @@ impl Store {
             if self.assets_path().exists() {
                 fs::copy(self.assets_path(), &dest_assets).map_err(|err| err.to_string())?;
             }
+            if self.groups_path().exists() {
+                fs::copy(self.groups_path(), &dest_groups).map_err(|err| err.to_string())?;
+            } else {
+                write_groups(&dest_groups, &self.groups)?;
+            }
             Ok::<(), String>(())
         })();
         if let Err(err) = copy_result {
             let _ = fs::remove_file(&dest_notes);
             let _ = fs::remove_file(&dest_assets);
+            let _ = fs::remove_file(&dest_groups);
             return Err(err);
         }
         let old_notes = self.notes_path();
         let old_assets = self.assets_path();
+        let old_groups = self.groups_path();
         self.set_data_dir(new_dir);
         let _ = fs::remove_file(old_notes);
         let _ = fs::remove_file(old_assets);
+        let _ = fs::remove_file(old_groups);
         self.settings_dirty = true;
         self.flush();
         Ok(())
@@ -313,6 +590,8 @@ impl Store {
         self.flush();
         self.set_data_dir(new_dir);
         self.notes = self.read_notes_resilient();
+        self.groups = self.read_groups_resilient();
+        self.ensure_default_group();
         self.settings_dirty = true;
         self.flush();
         Ok(())
@@ -321,6 +600,43 @@ impl Store {
     fn set_data_dir(&mut self, new_dir: PathBuf) {
         self.settings.data_dir = new_dir.display().to_string();
         self.data_dir = new_dir;
+    }
+
+    fn ensure_default_group(&mut self) {
+        if self.groups.is_empty() {
+            self.groups.push(Group {
+                id: new_id(),
+                name: "기본".into(),
+                color: "sun".into(),
+                edge: "left".into(),
+                y_ratio: 0.2,
+                hidden: false,
+                always_on_top: self.settings.index_always_on_top,
+                auto_hide: self.settings.index_auto_hide,
+                created_at_ms: now_ms(),
+            });
+            self.groups_dirty = true;
+        }
+        let fallback = self.groups[0].id.clone();
+        let known: std::collections::HashSet<String> =
+            self.groups.iter().map(|group| group.id.clone()).collect();
+        for note in &mut self.notes {
+            if note.group_id.is_empty() || !known.contains(&note.group_id) {
+                note.group_id = fallback.clone();
+                self.notes_dirty = true;
+            }
+        }
+    }
+
+    fn read_groups_resilient(&self) -> Vec<Group> {
+        match read_groups(&self.groups_path()) {
+            Ok(groups) => groups,
+            Err(err) => {
+                eprintln!("groups reset: {err}");
+                quarantine(&self.groups_path());
+                Vec::new()
+            }
+        }
     }
 
     fn read_notes_resilient(&self) -> Vec<Note> {
@@ -340,6 +656,10 @@ impl Store {
 
     fn assets_path(&self) -> PathBuf {
         self.data_dir.join("assets.parquet")
+    }
+
+    fn groups_path(&self) -> PathBuf {
+        self.data_dir.join("groups.parquet")
     }
 }
 
@@ -379,22 +699,36 @@ fn welcome_note() -> Note {
         height: DEFAULT_HEIGHT,
         pinned: true,
         collapsed: false,
+        locked: false,
+        seal: String::new(),
+        seal_label: String::new(),
         is_open: true,
+        listed: false,
         archived: false,
         font_scale: 1.0,
         opacity: 1.0,
         created_at_ms: now,
         updated_at_ms: now,
         remind_at_ms: None,
+        tags: Vec::new(),
+        group_id: String::new(),
+        font_style: crate::model::FontStyle::default(),
     }
 }
 
 fn display_title(note: &Note) -> String {
+    if !note.seal.is_empty() {
+        return crate::model::cover_title(&note.seal_label);
+    }
     let title = note.title.trim();
-    if title.is_empty() {
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    let line = crate::model::first_line(&crate::model::plain_text(&note.body_html));
+    if line.is_empty() {
         "빈 노트".into()
     } else {
-        title.to_string()
+        line
     }
 }
 
@@ -453,12 +787,33 @@ fn notes_schema() -> Arc<Schema> {
         Field::new("pinned", DataType::Boolean, false),
         Field::new("collapsed", DataType::Boolean, false),
         Field::new("is_open", DataType::Boolean, false),
+        Field::new("listed", DataType::Boolean, false),
         Field::new("archived", DataType::Boolean, false),
         Field::new("font_scale", DataType::Float64, false),
         Field::new("opacity", DataType::Float64, false),
         Field::new("created_at_ms", DataType::Int64, false),
         Field::new("updated_at_ms", DataType::Int64, false),
         Field::new("remind_at_ms", DataType::Int64, true),
+        Field::new("tags", DataType::Utf8, false),
+        Field::new("group_id", DataType::Utf8, false),
+        Field::new("font_style", DataType::Utf8, false),
+        Field::new("locked", DataType::Boolean, false),
+        Field::new("seal", DataType::Utf8, false),
+        Field::new("seal_label", DataType::Utf8, false),
+    ]))
+}
+
+fn groups_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("color", DataType::Utf8, false),
+        Field::new("edge", DataType::Utf8, false),
+        Field::new("y_ratio", DataType::Float64, false),
+        Field::new("hidden", DataType::Boolean, false),
+        Field::new("created_at_ms", DataType::Int64, false),
+        Field::new("always_on_top", DataType::Boolean, false),
+        Field::new("auto_hide", DataType::Boolean, false),
     ]))
 }
 
@@ -469,6 +824,14 @@ fn settings_schema() -> Arc<Schema> {
         Field::new("restore_on_start", DataType::Boolean, false),
         Field::new("default_color", DataType::Utf8, false),
         Field::new("welcome_done", DataType::Boolean, false),
+        Field::new("index_always_on_top", DataType::Boolean, false),
+        Field::new("index_auto_hide", DataType::Boolean, false),
+        Field::new("index_on_all_spaces", DataType::Boolean, false),
+        Field::new("record_quality", DataType::Utf8, false),
+        Field::new("record_volume", DataType::Float64, false),
+        Field::new("ai_enabled", DataType::Boolean, false),
+        Field::new("ai_model", DataType::Utf8, false),
+        Field::new("ai_auto_title", DataType::Boolean, false),
     ]))
 }
 
@@ -515,6 +878,9 @@ fn write_notes(path: &Path, notes: &[Note]) -> Result<(), String> {
             notes.iter().map(|n| n.is_open).collect::<Vec<_>>(),
         )),
         Arc::new(BooleanArray::from(
+            notes.iter().map(|n| n.listed).collect::<Vec<_>>(),
+        )),
+        Arc::new(BooleanArray::from(
             notes.iter().map(|n| n.archived).collect::<Vec<_>>(),
         )),
         Arc::new(Float64Array::from(
@@ -531,6 +897,30 @@ fn write_notes(path: &Path, notes: &[Note]) -> Result<(), String> {
         )),
         Arc::new(Int64Array::from(
             notes.iter().map(|n| n.remind_at_ms).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            notes
+                .iter()
+                .map(|n| serde_json::to_string(&n.tags).unwrap_or_else(|_| "[]".into()))
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            notes.iter().map(|n| n.group_id.as_str()).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            notes
+                .iter()
+                .map(|n| serde_json::to_string(&n.font_style).unwrap_or_else(|_| "{}".into()))
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(BooleanArray::from(
+            notes.iter().map(|n| n.locked).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            notes.iter().map(|n| n.seal.as_str()).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            notes.iter().map(|n| n.seal_label.as_str()).collect::<Vec<_>>(),
         )),
     ];
     let batch = RecordBatch::try_new(schema, cols)
@@ -577,7 +967,11 @@ fn read_notes(path: &Path) -> Result<Vec<Note>, String> {
                 height: x_or(height.value(i), DEFAULT_HEIGHT),
                 pinned: pinned.value(i),
                 collapsed: collapsed.value(i),
+                locked: bool_at(batch, "locked", i, false),
+                seal: text_at(batch, "seal", i),
+                seal_label: text_at(batch, "seal_label", i),
                 is_open: is_open.value(i),
+                listed: listed_at(batch, i, !is_open.value(i)),
                 archived: archived.value(i),
                 font_scale: font_scale.value(i).clamp(0.85, 1.45),
                 opacity: opacity_at(batch, i),
@@ -588,6 +982,9 @@ fn read_notes(path: &Path) -> Result<Vec<Note>, String> {
                 } else {
                     Some(remind.value(i))
                 },
+                tags: tags_at(batch, i),
+                group_id: text_at(batch, "group_id", i),
+                font_style: font_style_at(batch, i),
             });
         }
     }
@@ -602,6 +999,14 @@ fn write_settings(path: &Path, settings: &Settings) -> Result<(), String> {
         Arc::new(BooleanArray::from(vec![settings.restore_on_start])),
         Arc::new(StringArray::from(vec![settings.default_color.as_str()])),
         Arc::new(BooleanArray::from(vec![settings.welcome_done])),
+        Arc::new(BooleanArray::from(vec![settings.index_always_on_top])),
+        Arc::new(BooleanArray::from(vec![settings.index_auto_hide])),
+        Arc::new(BooleanArray::from(vec![settings.index_on_all_spaces])),
+        Arc::new(StringArray::from(vec![settings.record_quality.as_str()])),
+        Arc::new(Float64Array::from(vec![settings.record_volume])),
+        Arc::new(BooleanArray::from(vec![settings.ai_enabled])),
+        Arc::new(StringArray::from(vec![settings.ai_model.as_str()])),
+        Arc::new(BooleanArray::from(vec![settings.ai_auto_title])),
     ];
     let batch = RecordBatch::try_new(schema, cols)
     .map_err(|err| err.to_string())?;
@@ -625,6 +1030,14 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
         restore_on_start: bools(batch, "restore_on_start")?.value(0),
         default_color: color_or_default(utf8(batch, "default_color")?.value(0)),
         welcome_done: bools(batch, "welcome_done")?.value(0),
+        index_always_on_top: bool_at(batch, "index_always_on_top", 0, true),
+        index_auto_hide: bool_at(batch, "index_auto_hide", 0, false),
+        index_on_all_spaces: bool_at(batch, "index_on_all_spaces", 0, false),
+        record_quality: record_quality_or_default(&text_at(batch, "record_quality", 0)),
+        record_volume: record_volume_or_default(f64_at(batch, "record_volume", 0, 100.0)),
+        ai_enabled: bool_at(batch, "ai_enabled", 0, false),
+        ai_model: ai_model_or_default(&text_at(batch, "ai_model", 0)),
+        ai_auto_title: bool_at(batch, "ai_auto_title", 0, false),
     })
 }
 
@@ -769,6 +1182,165 @@ fn bins<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a BinaryArray, Strin
     column(batch, name)
 }
 
+fn write_groups(path: &Path, groups: &[Group]) -> Result<(), String> {
+    let schema = groups_schema();
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(
+            groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            groups.iter().map(|g| g.color.as_str()).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            groups.iter().map(|g| g.edge.as_str()).collect::<Vec<_>>(),
+        )),
+        Arc::new(Float64Array::from(
+            groups.iter().map(|g| g.y_ratio).collect::<Vec<_>>(),
+        )),
+        Arc::new(BooleanArray::from(
+            groups.iter().map(|g| g.hidden).collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            groups.iter().map(|g| g.created_at_ms).collect::<Vec<_>>(),
+        )),
+        Arc::new(BooleanArray::from(
+            groups.iter().map(|g| g.always_on_top).collect::<Vec<_>>(),
+        )),
+        Arc::new(BooleanArray::from(
+            groups.iter().map(|g| g.auto_hide).collect::<Vec<_>>(),
+        )),
+    ];
+    let batch = RecordBatch::try_new(schema, cols).map_err(|err| err.to_string())?;
+    write_batch(path, &batch)
+}
+
+fn read_groups(path: &Path) -> Result<Vec<Group>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let batches = read_batches(path)?;
+    let mut groups = Vec::new();
+    for batch in &batches {
+        let id = utf8(batch, "id")?;
+        let name = utf8(batch, "name")?;
+        let color = utf8(batch, "color")?;
+        let edge = utf8(batch, "edge")?;
+        let y_ratio = f64s(batch, "y_ratio")?;
+        let hidden = bools(batch, "hidden")?;
+        let created = i64s(batch, "created_at_ms")?;
+        for i in 0..batch.num_rows() {
+            groups.push(Group {
+                id: id.value(i).to_string(),
+                name: clean_group_name(name.value(i)),
+                color: color_or_default(color.value(i)),
+                edge: group_edge(edge.value(i)),
+                y_ratio: y_ratio.value(i).clamp(0.0, 1.0),
+                hidden: hidden.value(i),
+                always_on_top: bool_at(batch, "always_on_top", i, true),
+                auto_hide: bool_at(batch, "auto_hide", i, false),
+                created_at_ms: created.value(i),
+            });
+        }
+    }
+    Ok(groups)
+}
+
+pub fn seal_secret(password: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let salt = uuid::Uuid::new_v4().simple().to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(password.as_bytes());
+    format!("{salt}:{}", hex_bytes(&hasher.finalize()))
+}
+
+pub fn seal_matches(stored: &str, password: &str) -> bool {
+    let Some((salt, expected)) = stored.split_once(':') else {
+        return false;
+    };
+    if salt.is_empty() || expected.is_empty() {
+        return false;
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(password.as_bytes());
+    let actual = hex_bytes(&hasher.finalize());
+    let left = actual.as_bytes();
+    let right = expected.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (one, other) in left.iter().zip(right.iter()) {
+        diff |= one ^ other;
+    }
+    diff == 0
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn text_at(batch: &RecordBatch, name: &str, index: usize) -> String {
+    match utf8(batch, name) {
+        Ok(values) if index < values.len() && !values.is_null(index) => values.value(index).to_string(),
+        _ => String::new(),
+    }
+}
+
+fn tags_at(batch: &RecordBatch, index: usize) -> Vec<String> {
+    let Ok(values) = utf8(batch, "tags") else {
+        return Vec::new();
+    };
+    if index >= values.len() || values.is_null(index) {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<String>>(values.value(index))
+        .map(|tags| clean_tags(&tags))
+        .unwrap_or_default()
+}
+
+fn font_style_at(batch: &RecordBatch, index: usize) -> crate::model::FontStyle {
+    let raw = text_at(batch, "font_style", index);
+    if raw.is_empty() {
+        return crate::model::FontStyle::default();
+    }
+    serde_json::from_str(&raw)
+        .map(crate::model::clean_font)
+        .unwrap_or_default()
+}
+
+fn bool_at(batch: &RecordBatch, name: &str, index: usize, fallback: bool) -> bool {
+    match bools(batch, name) {
+        Ok(values) if index < values.len() && !values.is_null(index) => values.value(index),
+        _ => fallback,
+    }
+}
+
+fn listed_at(batch: &RecordBatch, index: usize, fallback: bool) -> bool {
+    match bools(batch, "listed") {
+        Ok(values) if index < values.len() && !values.is_null(index) => values.value(index),
+        _ => fallback,
+    }
+}
+
+fn f64_at(batch: &RecordBatch, name: &str, index: usize, fallback: f64) -> f64 {
+    match f64s(batch, name) {
+        Ok(values) if index < values.len() && !values.is_null(index) => values.value(index),
+        _ => fallback,
+    }
+}
+
 fn opacity_at(batch: &RecordBatch, index: usize) -> f64 {
     match f64s(batch, "opacity") {
         Ok(values) if index < values.len() => crate::model::clamp_opacity(values.value(index)),
@@ -786,6 +1358,18 @@ fn x_or(value: f64, fallback: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{seal_matches, seal_secret};
+
+    #[test]
+    fn seal_accepts_only_the_same_password() {
+        let stored = seal_secret("한글암호");
+        assert!(seal_matches(&stored, "한글암호"));
+        assert!(!seal_matches(&stored, "다른암호"));
+        assert!(!seal_matches("broken", "한글암호"));
+        assert_eq!(crate::model::cover_title(""), "보호된 메모");
+        assert_eq!(crate::model::cover_title("  회의  "), "회의");
+    }
+
     use super::*;
 
     #[test]
@@ -802,9 +1386,11 @@ mod tests {
         let mut store = Store {
             settings,
             notes: Vec::new(),
+            groups: Vec::new(),
             config_path: config,
             data_dir: dir.clone(),
             notes_dirty: false,
+            groups_dirty: false,
             settings_dirty: false,
         };
         let now = now_ms();
@@ -819,13 +1405,29 @@ mod tests {
             height: 400.0,
             pinned: true,
             collapsed: false,
+            locked: true,
+            seal: "kept".into(),
+            seal_label: "별명".into(),
             is_open: true,
+            listed: true,
             archived: false,
             font_scale: 1.1,
             opacity: 0.8,
             created_at_ms: now,
             updated_at_ms: now,
             remind_at_ms: Some(now + 1000),
+            tags: vec!["장보기".into(), "우유".into()],
+            group_id: "group-1".into(),
+            font_style: crate::model::FontStyle {
+                family: "Georgia".into(),
+                size: 18.0,
+                color: "#112233".into(),
+                background: String::new(),
+                strike: true,
+                underline: false,
+                bold: false,
+                italic: true,
+            },
         });
         store.notes_dirty = true;
         store.flush();
@@ -841,7 +1443,9 @@ mod tests {
             config_path: dir.join("config.parquet"),
             settings: reloaded_settings,
             notes: Vec::new(),
+            groups: Vec::new(),
             notes_dirty: false,
+            groups_dirty: false,
             settings_dirty: false,
         };
         reloaded.notes = reloaded.read_notes_resilient();
@@ -850,6 +1454,25 @@ mod tests {
         assert_eq!(reloaded.notes[0].body_html, "<p>우유</p>");
         assert_eq!(reloaded.notes[0].remind_at_ms, Some(now + 1000));
         assert!((reloaded.notes[0].opacity - 0.8).abs() < 0.001);
+        assert_eq!(reloaded.notes[0].tags, vec!["장보기".to_string(), "우유".to_string()]);
+        assert_eq!(reloaded.notes[0].group_id, "group-1");
+        assert!(reloaded.notes[0].listed);
+        assert!(reloaded.notes[0].locked);
+        assert_eq!(reloaded.notes[0].seal, "kept");
+        assert_eq!(reloaded.notes[0].seal_label, "별명");
+        let hidden = reloaded.summaries(false);
+        assert_eq!(hidden[0].title, "별명");
+        assert!(!hidden[0].search_text.contains("장보기"));
+        assert_eq!(reloaded.dto("note-1").unwrap().title, "별명");
+        assert_eq!(reloaded.notes[0].font_style.family, "Georgia");
+        assert!((reloaded.notes[0].font_style.size - 18.0).abs() < 0.01);
+        assert!(reloaded.notes[0].font_style.strike);
+        assert!(reloaded.notes[0].font_style.italic);
+        assert_eq!(reloaded.settings.record_quality, "low");
+        assert!((reloaded.settings.record_volume - 100.0).abs() < 0.001);
+        assert!(!reloaded.settings.ai_enabled);
+        assert_eq!(reloaded.settings.ai_model, "");
+        assert!(!reloaded.settings.ai_auto_title);
 
         let legacy = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("font_scale", DataType::Float64, false)])),
@@ -866,6 +1489,91 @@ mod tests {
                 .unwrap(),
             vec![1, 2, 3, 4]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_group_moves_notes_to_trash() {
+        let dir = std::env::temp_dir().join(format!("stikies-delete-{}", new_id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::default();
+        settings.data_dir = dir.display().to_string();
+        settings.welcome_done = true;
+        let now = now_ms();
+        let note = |id: &str, group_id: &str| Note {
+            id: id.into(),
+            title: id.into(),
+            body_html: String::new(),
+            color: "sun".into(),
+            x: 80.0,
+            y: 80.0,
+            width: 300.0,
+            height: 400.0,
+            pinned: false,
+            collapsed: false,
+            locked: false,
+            seal: String::new(),
+            seal_label: String::new(),
+            is_open: true,
+            listed: false,
+            archived: false,
+            font_scale: 1.0,
+            opacity: 1.0,
+            created_at_ms: now,
+            updated_at_ms: now,
+            remind_at_ms: None,
+            tags: Vec::new(),
+            group_id: group_id.into(),
+            font_style: crate::model::FontStyle::default(),
+        };
+        let mut store = Store {
+            settings,
+            notes: vec![note("n1", "g1"), note("n2", "g2")],
+            groups: vec![
+                Group {
+                    id: "g1".into(),
+                    name: "업무".into(),
+                    color: "sky".into(),
+                    edge: "left".into(),
+                    y_ratio: 0.2,
+                    hidden: false,
+                    always_on_top: true,
+                    auto_hide: false,
+                    created_at_ms: now,
+                },
+                Group {
+                    id: "g2".into(),
+                    name: "개인".into(),
+                    color: "sun".into(),
+                    edge: "right".into(),
+                    y_ratio: 0.4,
+                    hidden: false,
+                    always_on_top: true,
+                    auto_hide: true,
+                    created_at_ms: now,
+                },
+            ],
+            config_path: dir.join("config.parquet"),
+            data_dir: dir.clone(),
+            notes_dirty: false,
+            groups_dirty: false,
+            settings_dirty: false,
+        };
+        let (archived, replacement) = store.delete_group("g1").unwrap();
+        assert_eq!(archived, vec!["n1".to_string()]);
+        assert!(replacement.is_none());
+        assert!(store.notes[0].archived && !store.notes[0].is_open);
+        assert_eq!(store.notes[0].group_id, "g2");
+        assert!(!store.notes[1].archived);
+        assert!(store.groups.iter().all(|group| group.id != "g1"));
+
+        let (archived, replacement) = store.delete_group("g2").unwrap();
+        assert_eq!(archived, vec!["n2".to_string()]);
+        let new_id = replacement.expect("마지막 그룹은 기본 그룹으로 다시 만들어집니다");
+        assert_eq!(store.groups.len(), 1);
+        assert_eq!(store.groups[0].name, "기본");
+        assert!(store.notes.iter().all(|item| item.archived && item.group_id == new_id));
         let _ = fs::remove_dir_all(&dir);
     }
 }
